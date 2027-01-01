@@ -10,9 +10,6 @@ use Illuminate\Support\Str;
 
 class KmdbService
 {
-    /**
-     * Store a document, extract text, and split into searchable chunks.
-     */
     public function createAndIndexDocument(array $data, ?UploadedFile $file = null): Document
     {
         $filePath = null;
@@ -45,9 +42,6 @@ class KmdbService
         return $document->load('chunks');
     }
 
-    /**
-     * Extract text from plain/markdown/text files safely on lightweight setups.
-     */
     protected function extractTextFromUploadedFile(UploadedFile $file): string
     {
         $ext = strtolower((string) $file->getClientOriginalExtension());
@@ -56,13 +50,9 @@ class KmdbService
             return is_string($raw) ? trim($raw) : '';
         }
 
-        // For binary formats like PDF/DOCX in POC, return empty unless text is pasted/parsed
         return '';
     }
 
-    /**
-     * Split document text into ~600-character chunks for fast retrieval on 8GB RAM.
-     */
     public function rebuildChunks(Document $document, string $text): void
     {
         $document->chunks()->delete();
@@ -106,11 +96,6 @@ class KmdbService
         }
     }
 
-    /**
-     * Search relevant chunks using keywords / LIKE fallback so it works reliably on all MySQL setups.
-     *
-     * @return Collection<int, DocumentChunk>
-     */
     public function searchRelevantChunks(string $query, ?int $projectId = null, int $limit = 4): Collection
     {
         $words = collect(preg_split('/[^\p{L}\p{N}_-]+/u', mb_strtolower($query)) ?: [])
@@ -133,7 +118,7 @@ class KmdbService
         if ($words->isNotEmpty()) {
             $q->where(function ($chunkQuery) use ($words) {
                 foreach ($words as $word) {
-                    $chunkQuery->orWhere('chunk_text', 'LIKE', '%' . $word . '%')
+                    $chunkQuery->orWhere('chunk_text', 'LIKE', '\%' . $word . '%')
                         ->orWhere('section_title', 'LIKE', '%' . $word . '%');
                 }
             });
@@ -141,18 +126,11 @@ class KmdbService
 
         $results = $q->limit($limit)->get();
 
-        if ($results->isEmpty()) {
-            return DocumentChunk::with('document')->limit($limit)->get();
-        }
-
-        return $results;
+        return $results->isEmpty()
+            ? DocumentChunk::with('document')->limit($limit)->get()
+            : $results;
     }
 
-    /**
-     * Ask Qwen using retrieved KMDB chunks as grounded context.
-     *
-     * @return array{answer: string, model: string, ok: bool, sources: array<int, array<string, mixed>>, error?: string}
-     */
     public function askWithContext(string $question, OllamaQwenService $qwen, ?int $projectId = null): array
     {
         $chunks = $this->searchRelevantChunks($question, $projectId, 4);
@@ -166,7 +144,7 @@ class KmdbService
             $ver = $doc?->version ?? 'v1.0';
             $title = $doc?->title ?? 'Document';
 
-            $contextParts[] = "\n{$chunk->chunk_text}";
+            $contextParts[] = "[{$code} {$ver}] {$chunk->chunk_text}";
             $sources[] = [
                 'doc_code' => $code,
                 'version' => $ver,
@@ -179,11 +157,9 @@ class KmdbService
 
         $systemPrompt = "You are a helpful Telecom Project Management assistant. Answer using ONLY the provided KMDB context when available. Mention the document code and version if used. If the context does not contain the answer, say clearly what is missing.";
 
-        $userPrompt = "KMDB Context:\n{$contextBlock}\n\nUser Question:\n{$question}";
-
         $res = $qwen->chat([
             ['role' => 'system', 'content' => $systemPrompt],
-            ['role' => 'user', 'content' => $userPrompt],
+            ['role' => 'user', 'content' => "KMDB Context:\n{$contextBlock}\n\nUser Question:\n{$question}"],
         ]);
 
         return [
@@ -192,6 +168,47 @@ class KmdbService
             'answer' => $res['ok'] ? $res['content'] : '',
             'sources' => $sources,
             'error' => $res['error'] ?? null,
+        ];
+    }
+
+    public function generateDraftDocument(
+        string $topic,
+        string $docType,
+        OllamaQwenService $qwen,
+        ?int $projectId = null
+    ): array {
+        $docType = in_array(strtoupper($docType), ['SOP', 'MOP'], true) ? strtoupper($docType) : 'SOP';
+        $chunks = $this->searchRelevantChunks($topic, $projectId, 3);
+
+        $refText = $chunks->map(function ($c) {
+            $code = $c->document?->doc_code ?? 'REF';
+            return "[{$code}] {$c->chunk_text}";
+        })->implode("\n\n");
+
+        $systemPrompt = "You are a Telecom Operations Documentation Engineer. Write a clear, concise {$docType} in Markdown with these exact sections: 1. Purpose, 2. Prerequisites & Safety, 3. Step-by-Step Procedure, 4. Verification & Rollback. Keep it practical and avoid any placeholder credentials or real IPs.";
+
+        $res = $qwen->chat([
+            ['role' => 'system', 'content' => $systemPrompt],
+            ['role' => 'user', 'content' => "Topic: {$topic}\n\nExisting KMDB Reference (use if relevant):\n" . ($refText ?: 'None')],
+        ]);
+
+        if (!$res['ok']) {
+            return ['ok' => false, 'error' => $res['error'] ?? 'Failed to generate draft.'];
+        }
+
+        $doc = $this->createAndIndexDocument([
+            'project_id' => $projectId,
+            'doc_type' => $docType,
+            'version' => 'v0.1-draft',
+            'title' => '[AI Draft] ' . ucfirst(trim($topic)),
+            'status' => 'draft',
+            'content_text' => $res['content'],
+        ]);
+
+        return [
+            'ok' => true,
+            'document' => $doc,
+            'model' => $res['model'],
         ];
     }
 }
